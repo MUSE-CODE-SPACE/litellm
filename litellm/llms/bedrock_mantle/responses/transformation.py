@@ -15,7 +15,7 @@ role / access key / profile / web identity), signed via the shared
 BaseAWSLLM._sign_request after the request body is finalized.
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from litellm._logging import verbose_logger
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
@@ -25,7 +25,10 @@ from litellm.llms.bedrock_mantle.common_utils import (
 )
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams
+from litellm.types.llms.openai import (
+    ResponseInputParam,
+    ResponsesAPIOptionalRequestParams,
+)
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 
@@ -41,6 +44,8 @@ _BASE_SUFFIXES_TO_STRIP = (
 
 # Per Bedrock Mantle Responses API validation errors.
 _BEDROCK_MANTLE_SUPPORTED_RESPONSE_TOOL_TYPES = frozenset({"function", "mcp", "custom", "namespace", "tool_search"})
+
+_BEDROCK_MANTLE_SUPPORTED_SERVICE_TIERS = frozenset({"auto", "default"})
 
 
 class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPIConfig):
@@ -93,6 +98,58 @@ class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPI
         return False
 
     @staticmethod
+    def _is_additional_tools_item(item: Any) -> bool:
+        return isinstance(item, dict) and item.get("type") == "additional_tools"
+
+    @classmethod
+    def _hoist_additional_tools(
+        cls, input: Union[str, ResponseInputParam]
+    ) -> tuple[Union[str, ResponseInputParam], list[Any]]:
+        if not isinstance(input, list):
+            return input, []
+        if not any(cls._is_additional_tools_item(item) for item in input):
+            return input, []
+        nested_tools = [
+            tool for item in input if cls._is_additional_tools_item(item) for tool in (item.get("tools") or [])
+        ]
+        verbose_logger.warning(
+            "Bedrock Mantle Responses API: hoisting %d tool(s) out of 'additional_tools' input item(s) "
+            "into the top-level tools array (Mantle rejects that input item type).",
+            len(nested_tools),
+        )
+        remaining_input = [item for item in input if not cls._is_additional_tools_item(item)]
+        return remaining_input, nested_tools
+
+    def transform_responses_api_request(
+        self,
+        model: str,
+        input: Union[str, ResponseInputParam],
+        response_api_optional_request_params: dict,
+        litellm_params: GenericLiteLLMParams,
+        headers: dict,
+    ) -> dict:
+        remaining_input, hoisted_tools = self._hoist_additional_tools(input)
+        supported_hoisted_tools = self._filter_unsupported_tools(hoisted_tools)
+        merged_params = (
+            {
+                **response_api_optional_request_params,
+                "tools": [
+                    *(response_api_optional_request_params.get("tools") or []),
+                    *supported_hoisted_tools,
+                ],
+            }
+            if supported_hoisted_tools
+            else response_api_optional_request_params
+        )
+        return super().transform_responses_api_request(
+            model=model,
+            input=remaining_input,
+            response_api_optional_request_params=merged_params,
+            litellm_params=litellm_params,
+            headers=headers,
+        )
+
+    @staticmethod
     def _filter_unsupported_tools(tools: List[Any]) -> List[Any]:
         """Keep only tool types Mantle's Responses API accepts."""
         kept: List[Any] = []
@@ -116,16 +173,30 @@ class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPI
 
         return kept
 
+    @staticmethod
+    def _drop_unsupported_service_tier(params: dict) -> dict:
+        service_tier = params.get("service_tier")
+        if service_tier is None or service_tier in _BEDROCK_MANTLE_SUPPORTED_SERVICE_TIERS:
+            return params
+        verbose_logger.warning(
+            "Bedrock Mantle Responses API: dropping unsupported service_tier %r (supported: %s).",
+            service_tier,
+            sorted(_BEDROCK_MANTLE_SUPPORTED_SERVICE_TIERS),
+        )
+        return {key: value for key, value in params.items() if key != "service_tier"}
+
     def map_openai_params(
         self,
         response_api_optional_params: ResponsesAPIOptionalRequestParams,
         model: str,
         drop_params: bool,
     ) -> Dict:
-        params = super().map_openai_params(
-            response_api_optional_params=response_api_optional_params,
-            model=model,
-            drop_params=drop_params,
+        params = self._drop_unsupported_service_tier(
+            super().map_openai_params(
+                response_api_optional_params=response_api_optional_params,
+                model=model,
+                drop_params=drop_params,
+            )
         )
 
         tools = params.get("tools")

@@ -373,6 +373,253 @@ class TestBedrockMantleResponsesTools:
         assert "web_search" in str(mock_warning.call_args)
 
 
+def _codex_exec_tool():
+    return {
+        "type": "custom",
+        "name": "exec",
+        "description": "Run JavaScript code to orchestrate/compose tool calls",
+        "format": {
+            "type": "grammar",
+            "syntax": "lark",
+            "definition": "start: SOURCE\nSOURCE: /[\\s\\S]+/",
+        },
+    }
+
+
+def _codex_wait_tool():
+    return {
+        "type": "function",
+        "name": "wait",
+        "strict": False,
+        "parameters": {
+            "type": "object",
+            "properties": {"cell_id": {"type": "string"}},
+            "required": ["cell_id"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def _codex_additional_tools_input(extra_nested_tools=()):
+    return [
+        {
+            "type": "additional_tools",
+            "role": "developer",
+            "tools": [_codex_exec_tool(), _codex_wait_tool(), *extra_nested_tools],
+        },
+        {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "instructions"}],
+        },
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "hi"}],
+        },
+    ]
+
+
+class TestBedrockMantleAdditionalToolsHoisting:
+    def test_additional_tools_item_hoisted_to_top_level_tools(self):
+        cfg = BedrockMantleResponsesAPIConfig()
+        body = cfg.transform_responses_api_request(
+            model="openai.gpt-5.6-luna",
+            input=_codex_additional_tools_input(),
+            response_api_optional_request_params={},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+        assert [item["type"] for item in body["input"]] == ["message", "message"]
+        assert [tool["name"] for tool in body["tools"]] == ["exec", "wait"]
+
+    def test_unsupported_nested_tool_types_are_dropped(self):
+        cfg = BedrockMantleResponsesAPIConfig()
+        body = cfg.transform_responses_api_request(
+            model="openai.gpt-5.6-luna",
+            input=_codex_additional_tools_input(
+                extra_nested_tools=({"type": "web_search"},)
+            ),
+            response_api_optional_request_params={},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+        assert [tool["name"] for tool in body["tools"]] == ["exec", "wait"]
+
+    def test_hoisted_tools_appended_after_existing_top_level_tools(self):
+        cfg = BedrockMantleResponsesAPIConfig()
+        body = cfg.transform_responses_api_request(
+            model="openai.gpt-5.6-luna",
+            input=_codex_additional_tools_input(),
+            response_api_optional_request_params={
+                "tools": [{"type": "function", "name": "existing"}]
+            },
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+        assert [tool["name"] for tool in body["tools"]] == ["existing", "exec", "wait"]
+
+    def test_multiple_additional_tools_items_all_hoisted(self):
+        cfg = BedrockMantleResponsesAPIConfig()
+        second_item = {
+            "type": "additional_tools",
+            "role": "developer",
+            "tools": [{"type": "function", "name": "second"}],
+        }
+        body = cfg.transform_responses_api_request(
+            model="openai.gpt-5.6-luna",
+            input=[*_codex_additional_tools_input(), second_item],
+            response_api_optional_request_params={},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+        assert [item["type"] for item in body["input"]] == ["message", "message"]
+        assert [tool["name"] for tool in body["tools"]] == ["exec", "wait", "second"]
+
+    def test_additional_tools_item_with_no_usable_tools_still_removed(self):
+        cfg = BedrockMantleResponsesAPIConfig()
+        body = cfg.transform_responses_api_request(
+            model="openai.gpt-5.6-luna",
+            input=[
+                {"type": "additional_tools", "role": "developer", "tools": []},
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "hi"}],
+                },
+            ],
+            response_api_optional_request_params={},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+        assert [item["type"] for item in body["input"]] == ["message"]
+        assert "tools" not in body
+
+    def test_string_input_passthrough(self):
+        cfg = BedrockMantleResponsesAPIConfig()
+        body = cfg.transform_responses_api_request(
+            model="openai.gpt-5.5",
+            input="hello",
+            response_api_optional_request_params={},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+        assert body["input"] == "hello"
+        assert "tools" not in body
+
+    def test_input_without_additional_tools_unchanged(self):
+        cfg = BedrockMantleResponsesAPIConfig()
+        input_items = [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}],
+            }
+        ]
+        body = cfg.transform_responses_api_request(
+            model="openai.gpt-5.5",
+            input=input_items,
+            response_api_optional_request_params={},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+        assert body["input"] == input_items
+        assert "tools" not in body
+
+    def test_hoist_logged_at_warning_level(self):
+        from unittest.mock import patch
+
+        cfg = BedrockMantleResponsesAPIConfig()
+        with patch(
+            "litellm.llms.bedrock_mantle.responses.transformation.verbose_logger.warning"
+        ) as mock_warning:
+            cfg.transform_responses_api_request(
+                model="openai.gpt-5.6-luna",
+                input=_codex_additional_tools_input(),
+                response_api_optional_request_params={},
+                litellm_params=GenericLiteLLMParams(),
+                headers={},
+            )
+        assert any(
+            "additional_tools" in str(call) for call in mock_warning.call_args_list
+        )
+
+
+class TestBedrockMantleServiceTier:
+    @pytest.mark.parametrize("tier", ["priority", "flex"])
+    def test_unsupported_service_tier_dropped(self, tier):
+        cfg = BedrockMantleResponsesAPIConfig()
+        params = cfg.map_openai_params(
+            response_api_optional_params={"service_tier": tier},
+            model="openai.gpt-5.5",
+            drop_params=False,
+        )
+        assert "service_tier" not in params
+
+    @pytest.mark.parametrize("tier", ["auto", "default"])
+    def test_supported_service_tier_kept(self, tier):
+        cfg = BedrockMantleResponsesAPIConfig()
+        params = cfg.map_openai_params(
+            response_api_optional_params={"service_tier": tier},
+            model="openai.gpt-5.5",
+            drop_params=False,
+        )
+        assert params["service_tier"] == tier
+
+    def test_absent_service_tier_untouched(self):
+        cfg = BedrockMantleResponsesAPIConfig()
+        params = cfg.map_openai_params(
+            response_api_optional_params={"stream": True},
+            model="openai.gpt-5.5",
+            drop_params=False,
+        )
+        assert "service_tier" not in params
+        assert params["stream"] is True
+
+    def test_drop_logged_at_warning_level(self):
+        from unittest.mock import patch
+
+        cfg = BedrockMantleResponsesAPIConfig()
+        with patch(
+            "litellm.llms.bedrock_mantle.responses.transformation.verbose_logger.warning"
+        ) as mock_warning:
+            cfg.map_openai_params(
+                response_api_optional_params={"service_tier": "priority"},
+                model="openai.gpt-5.5",
+                drop_params=False,
+            )
+        assert mock_warning.call_count == 1
+        assert "priority" in str(mock_warning.call_args)
+
+
+class TestBedrockMantleCodexRequestEndToEnd:
+    def test_codex_0_144_body_becomes_mantle_acceptable(self):
+        cfg = BedrockMantleResponsesAPIConfig()
+        params = cfg.map_openai_params(
+            response_api_optional_params={
+                "service_tier": "priority",
+                "stream": True,
+                "store": False,
+                "tool_choice": "auto",
+                "parallel_tool_calls": False,
+            },
+            model="openai.gpt-5.6-luna",
+            drop_params=False,
+        )
+        body = cfg.transform_responses_api_request(
+            model="openai.gpt-5.6-luna",
+            input=_codex_additional_tools_input(),
+            response_api_optional_request_params=params,
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+        assert "service_tier" not in body
+        assert all(item["type"] != "additional_tools" for item in body["input"])
+        assert [tool["name"] for tool in body["tools"]] == ["exec", "wait"]
+        assert body["stream"] is True
+        assert body["tool_choice"] == "auto"
+
+
 class TestBedrockMantleResponsesRegistry:
     def test_registry_returns_config_for_gpt_5_5(self, local_cost_map):
         # gpt-5.x advertises /v1/responses in supported_endpoints (capability)
